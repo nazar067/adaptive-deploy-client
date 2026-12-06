@@ -88,7 +88,7 @@ certbot renew --dry-run
 
 ```bash
 read -rsp 'AdaptiveDeploy password: ' AD_PASSWORD; echo
-printf '%s\n' "$AD_PASSWORD" | runuser -u adaptive-web -- /usr/bin/node /opt/adaptive-client/dist-server/admin.js nazar067
+printf '%s\n' "$AD_PASSWORD" | runuser -u adaptive-web -- /usr/bin/node /opt/adaptive-deploy-client/dist-server/admin.js nazar067
 unset AD_PASSWORD
 ```
 

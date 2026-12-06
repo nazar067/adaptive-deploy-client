@@ -6,11 +6,11 @@ cd "$(dirname "$0")/.."
 getent group adaptive-api >/dev/null || groupadd --system adaptive-api
 id adaptive-web >/dev/null 2>&1 || useradd --system --gid www-data --no-create-home --shell /usr/sbin/nologin adaptive-web
 usermod -aG adaptive-api adaptive-web
-install -d -m 0755 /opt/adaptive-client
+install -d -m 0755 /opt/adaptive-deploy-client
 # Only copy reviewed code and locally built dependencies, never execute npm as root.
-cp -a dist dist-server node_modules package.json /opt/adaptive-client/
-chown -hR root:root /opt/adaptive-client
-chmod -R go-w /opt/adaptive-client
+cp -a dist dist-server node_modules package.json /opt/adaptive-deploy-client/
+chown -hR root:root /opt/adaptive-deploy-client
+chmod -R go-w /opt/adaptive-deploy-client
 if ! runuser -u postgres -- psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='adaptive-web'" | grep -qx 1; then
   runuser -u postgres -- createuser --no-superuser --no-createdb --no-createrole adaptive-web
 fi

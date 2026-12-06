@@ -6,12 +6,12 @@ Requires=adaptive-engine.service
 User=adaptive-web
 Group=www-data
 SupplementaryGroups=adaptive-api
-WorkingDirectory=/opt/adaptive-client
+WorkingDirectory=/opt/adaptive-deploy-client
 RuntimeDirectory=adaptive-web
 RuntimeDirectoryMode=0750
 Environment=NODE_ENV=production
 Environment=PUBLIC_ORIGIN=https://adaptive.bandura.monster
-ExecStart=/usr/bin/node /opt/adaptive-client/dist-server/index.js
+ExecStart=/usr/bin/node /opt/adaptive-deploy-client/dist-server/index.js
 Restart=on-failure
 NoNewPrivileges=true
 ProtectSystem=strict
