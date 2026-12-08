@@ -13,9 +13,26 @@ app.post('/api/login',limiter,async(req,res)=>{const {login,password}=req.body||
 app.use('/api',async(req,res,next)=>{const token=session(req);if(!token){res.status(401).json({detail:'Authentication required'});return;}const {rows}=await pool.query('SELECT administrator.login FROM sessions CROSS JOIN administrator WHERE token_hash=$1 AND expires_at>now() AND administrator.id=1',[tokenHash(token)]);if(!rows[0]){res.status(401).json({detail:'Authentication required'});return;}res.locals.login=rows[0].login;next();});
 app.get('/api/me',(_,res)=>res.json({login:res.locals.login}));
 app.post('/api/logout',async(req,res)=>{const token=session(req);if(token)await pool.query('DELETE FROM sessions WHERE token_hash=$1',[tokenHash(token)]);res.clearCookie(cookie,options).json({ok:true});});
-function callEngine(method:string,path:string,body?:unknown):Promise<{status:number,data:unknown}>{return new Promise((ok,fail)=>{const content=body===undefined?undefined:JSON.stringify(body);const request=http.request({socketPath:engine,path,method,headers:content?{'Content-Type':'application/json','Content-Length':Buffer.byteLength(content)}:{}},response=>{const chunks:Buffer[]=[];let size=0;response.on('data',(chunk:Buffer)=>{size+=chunk.length;if(size>512*1024){response.destroy();fail(Error('Response too large'));}else chunks.push(chunk);});response.on('error',fail);response.on('end',()=>{try{ok({status:response.statusCode||502,data:JSON.parse(Buffer.concat(chunks).toString())});}catch(e){fail(e);}});});request.setTimeout(15000,()=>request.destroy(Error('Engine timeout')));request.on('error',fail);request.end(content);});}
+function callEngine(method:string,path:string,body?:unknown):Promise<{status:number,data:unknown}>{return new Promise((ok,fail)=>{const content=body===undefined?undefined:JSON.stringify(body);const request=http.request({socketPath:engine,path,method,headers:content?{'Content-Type':'application/json','Content-Length':Buffer.byteLength(content)}:{}},response=>{const chunks:Buffer[]=[];let size=0;response.on('data',(chunk:Buffer)=>{size+=chunk.length;if(size>(path==='/minecraft/instances'?2*1024*1024:512*1024)){response.destroy();fail(Error('Response too large'));}else chunks.push(chunk);});response.on('error',fail);response.on('end',()=>{try{ok({status:response.statusCode||502,data:JSON.parse(Buffer.concat(chunks).toString())});}catch(e){fail(e);}});});request.setTimeout(15000,()=>request.destroy(Error('Engine timeout')));request.on('error',fail);request.end(content);});}
 async function proxy(res:express.Response,method:string,path:string,body?:unknown){try{const r=await callEngine(method,path,body);res.status(r.status).json(r.data);}catch{res.status(502).json({detail:'Engine unavailable'});}}
 app.get('/api/minecraft/options',(_,res)=>proxy(res,'GET','/minecraft/options'));
+
+// Exact authenticated routes only. Reconstruct query strings instead of forwarding arbitrary paths.
+app.get('/api/minecraft/instances',(_,res)=>proxy(res,'GET','/minecraft/instances'));
+app.get('/api/minecraft/instances/:route',(req,res)=>{
+ const route=req.params.route;
+ if(!['options','loaders','search','versions'].includes(route)){res.sendStatus(404);return;}
+ const params=new URLSearchParams();
+ for(const k of ['version','loader','provider','kind','q','project']){const v=req.query[k];if(typeof v==='string'&&v.length<=100)params.set(k,v);}
+ return proxy(res,'GET',`/minecraft/instances/${route}?${params.toString()}`);
+});
+app.post('/api/minecraft/instances',(req,res)=>proxy(res,'POST','/minecraft/instances',req.body));
+app.post('/api/minecraft/instances/:id/:action',(req,res)=>{
+ const {id,action}=req.params;
+ if(!/^[a-f0-9]{32}$/.test(id)||!['start','stop','delete'].includes(action)){res.sendStatus(404);return;}
+ return proxy(res,'POST',`/minecraft/instances/${id}/${action}`,req.body);
+});
+
 app.get('/api/services',(_,res)=>proxy(res,'GET','/services'));app.get('/api/jobs',(_,res)=>proxy(res,'GET','/jobs'));app.post('/api/deploy',(req,res)=>proxy(res,'POST','/deploy',req.body));
 app.post('/api/services/:slot/:action',(req,res)=>{const {slot,action}=req.params;if(!['telegram','website','minecraft'].includes(slot)||!['start','stop'].includes(action)){res.sendStatus(404);return;}return proxy(res,'POST',`/services/${slot}/${action}`);});
 app.use('/api',(_,res)=>res.status(404).json({detail:'Not found'}));app.use(express.static(resolve('dist'),{index:'index.html',dotfiles:'deny'}));
