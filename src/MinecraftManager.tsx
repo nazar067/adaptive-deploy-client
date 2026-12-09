@@ -1,18 +1,16 @@
 import React,{useEffect,useRef,useState} from 'react';
 import MinecraftAdmin from './MinecraftAdmin';
 
-type Loader='vanilla'|'fabric'|'forge';
+type Loader='vanilla'|'fabric'|'forge'|'neoforge';
 type Provider='modrinth'|'curseforge';
-type Kind='mod'|'modpack';
 type Ref={provider:Provider;project_id:string;version_id:string};
-type Pick=Ref&{name:string;versionName:string};
 type Option={id:string;name:string};
 type Spec={name:string;version:string;loader:Loader;loader_version:string|null;port:number;memory_mb:number;mods:Ref[];pack:Ref|null;accept_eula:boolean;white_list?:boolean};
 export type Instance={id:string;slot:string;spec:Spec;ready:boolean;active:boolean;busy:boolean;status:string;action?:string;error?:string;java_major?:number;loader_version?:string;mods_installed:string[];steps:{name:string;status:string}[];duration_seconds?:number;firewall?:string};
-type Options={versions:string[];ports:number[];curseforge:boolean;limit:number};
+type Options={versions:string[];ports:number[];curseforge:boolean;limit:number;max_heap_mb?:number};
 const base='/minecraft/instances';
 const statuses:Record<string,string>={queued:'У черзі',running:'Виконується',succeeded:'Успішно',failed:'Помилка',interrupted:'Перервано',executed:'Виконано',skipped:'Пропущено',verified:'Перевірено'};
-const loaderNames={vanilla:'Vanilla',fabric:'Fabric',forge:'Forge'};
+const loaderNames={vanilla:'Vanilla',fabric:'Fabric',forge:'Forge',neoforge:'NeoForge'};
 function textError(e:unknown){return e instanceof Error?e.message:'Помилка запиту';}
 async function request<T>(path:string,body?:unknown):Promise<T>{
   const r=await fetch('/api'+base+path,{method:body===undefined?'GET':'POST',credentials:'same-origin',cache:'no-store',headers:body===undefined?{}:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
@@ -20,46 +18,80 @@ async function request<T>(path:string,body?:unknown):Promise<T>{
   return r.json() as Promise<T>;
 }
 function query(params:Record<string,string>){return '?'+new URLSearchParams(params).toString();}
-function ref(x:Pick):Ref{return {provider:x.provider,project_id:x.project_id,version_id:x.version_id};}
+type PackLoader=Exclude<Loader,'vanilla'>;
+type PackRelease={id:string;name:string;compatibility:{loader:PackLoader;game:string}[];channel:string};
+type PackPage={releases:PackRelease[];next_index:number|null};
+type PackSelection={project:Option;provider:Provider;loader:PackLoader;game:string;release:PackRelease};
 
-function Catalog({game,loader,kind,curseforge,onPick}:{game:string;loader:Loader;kind:Kind;curseforge:boolean;onPick:(p:Pick)=>void}){
-  const [provider,setProvider]=useState<Provider>('modrinth'),[q,setQ]=useState(''),[results,setResults]=useState<Option[]>([]),[project,setProject]=useState<Option|null>(null),[versions,setVersions]=useState<Option[]>([]),[vid,setVid]=useState(''),[loading,setLoading]=useState(false),[error,setError]=useState('');
+function PackCatalog({options,onPick,pending}:{options:Options;onPick:(p:PackSelection|null)=>void;pending:boolean}){
+  const [provider,setProvider]=useState<Provider>('modrinth');
+  const [q,setQ]=useState(''),[results,setResults]=useState<Option[]>([]),[project,setProject]=useState<Option|null>(null);
+  const [releases,setReleases]=useState<PackRelease[]>([]),[next,setNext]=useState<number|null>(null);
+  const [loader,setLoader]=useState<PackLoader|''>(''),[game,setGame]=useState(''),[releaseId,setReleaseId]=useState('');
+  const [loading,setLoading]=useState(false),[searched,setSearched]=useState(false),[error,setError]=useState('');
   const seq=useRef(0);
   useEffect(()=>()=>{seq.current++;},[]);
-  function reset(){seq.current++;setResults([]);setProject(null);setVersions([]);setVid('');setError('');setLoading(false);}
-  async function search(){const n=++seq.current;setLoading(true);setError('');setResults([]);setProject(null);setVersions([]);setVid('');try{const rows=await request<Option[]>('/search'+query({provider,kind,version:game,loader,q}));if(n===seq.current)setResults(rows);}catch(e){if(n===seq.current)setError(textError(e));}finally{if(n===seq.current)setLoading(false);}}
-  async function choose(p:Option){const n=++seq.current;setProject(p);setVersions([]);setVid('');setError('');setLoading(true);try{const rows=await request<Option[]>('/versions'+query({provider,kind,project:p.id,version:game,loader}));if(n===seq.current){setVersions(rows);setVid(rows[0]?.id||'');}}catch(e){if(n===seq.current)setError(textError(e));}finally{if(n===seq.current)setLoading(false);}}
-  return <div className="mc-catalog"><h3>{kind==='mod'?'Пошук модів':'Пошук збірок'}</h3>
-    <label>Платформа<select value={provider} onChange={e=>{reset();setProvider(e.target.value as Provider);}}><option value="modrinth">Modrinth</option><option value="curseforge" disabled={!curseforge}>CurseForge{!curseforge?' (потрібен API-ключ)':''}</option></select></label>
-    <label>Пошук<input value={q} maxLength={100} onChange={e=>setQ(e.target.value)} placeholder={kind==='mod'?'Fabric API, Lithium…':'All the Mods, Better MC…'} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();void search();}}}/></label>
-    <button type="button" className="secondary" disabled={loading||!game} onClick={search}>{loading?'Завантаження…':'Знайти'}</button>
+  function clearSelection(){onPick(null);setProject(null);setReleases([]);setNext(null);setLoader('');setGame('');setReleaseId('');}
+  function reset(){seq.current++;clearSelection();setResults([]);setLoading(false);setSearched(false);setError('');}
+  async function search(){
+    const n=++seq.current;clearSelection();setResults([]);setSearched(false);setError('');setLoading(true);
+    try{const rows=await request<Option[]>('/pack-search'+query({provider,q:q.trim()}));if(n===seq.current){setResults(rows);setSearched(true);}}
+    catch(e){if(n===seq.current)setError(textError(e));}finally{if(n===seq.current)setLoading(false);}
+  }
+  async function page(p:Option,index:number){
+    const n=++seq.current;setLoading(true);setError('');onPick(null);setReleaseId('');
+    if(index===0){setProject(p);setReleases([]);setNext(null);setLoader('');setGame('');}
+    try{
+      const x=await request<PackPage>('/pack-versions'+query({provider,project:p.id,index:String(index)}));
+      if(n===seq.current){setReleases(old=>index===0?x.releases:[...new Map([...old,...x.releases].map(r=>[r.id,r])).values()]);setNext(x.next_index);}
+    }catch(e){if(n===seq.current)setError(textError(e));}finally{if(n===seq.current)setLoading(false);}
+  }
+  const usable=releases.filter(r=>r.compatibility.some(c=>options.versions.includes(c.game)));
+  const loaders=(['forge','fabric','neoforge'] as const).filter(l=>usable.some(r=>r.compatibility.some(c=>c.loader===l&&options.versions.includes(c.game))));
+  const games=options.versions.filter(g=>usable.some(r=>r.compatibility.some(c=>c.loader===loader&&c.game===g)));
+  const files=usable.filter(r=>r.compatibility.some(c=>c.loader===loader&&c.game===game));
+  function chooseFile(id:string){setReleaseId(id);const r=files.find(v=>v.id===id);onPick(r&&project&&loader&&game?{project,provider,loader,game,release:r}:null);}
+  return <div className="mc-catalog"><h3>Готові збірки</h3>
+    <label>Платформа<select disabled={pending} value={provider} onChange={e=>{reset();setProvider(e.target.value as Provider);}}><option value="modrinth">Modrinth</option><option value="curseforge" disabled={!options.curseforge}>CurseForge{!options.curseforge?' (потрібен API-ключ)':''}</option></select></label>
+    <label>Назва збірки<input disabled={pending} value={q} maxLength={100} onChange={e=>{reset();setQ(e.target.value);}} placeholder="All the Mods 10, Better MC…" onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();if(!loading&&!pending)void search();}}}/></label>
+    <button type="button" className="secondary" disabled={loading||pending} onClick={search}>{loading&&!project?'Завантаження…':'Знайти збірку'}</button>
     {error&&<p role="alert" className="error">{error}</p>}
-    <div className="mc-results">{results.map(p=><button type="button" key={p.id} className={'secondary '+(project?.id===p.id?'mc-selected':'')} onClick={()=>choose(p)}>{p.name}</button>)}</div>
-    {project&&<><label>Версія {project.name}<select value={vid} onChange={e=>setVid(e.target.value)}><option value="">Оберіть файл</option>{versions.map(v=><option key={v.id} value={v.id}>{v.name}</option>)}</select></label>
-    {!loading&&!versions.length&&<p className="notice">Немає сумісних файлів.</p>}
-    <button type="button" disabled={!vid||loading} onClick={()=>onPick({provider,project_id:project.id,version_id:vid,name:project.name,versionName:versions.find(v=>v.id===vid)?.name||vid})}>{kind==='mod'?'Додати мод':'Обрати збірку'}</button></>}
+    {searched&&!results.length&&<p>Збірок не знайдено.</p>}
+    <div className="mc-results">{results.map(p=><button type="button" disabled={pending} key={p.id} className={'secondary '+(project?.id===p.id?'mc-selected':'')} onClick={()=>page(p,0)}>{p.name}</button>)}</div>
+    {project&&<>
+      <h3>{project.name}</h3>
+      {loading&&<p>Завантаження доступних версій…</p>}
+      {!loading&&!usable.length&&<p className="notice">На цій сторінці немає серверних файлів для підтримуваних версій Minecraft і завантажувачів.</p>}
+      {next!==null&&<button type="button" className="secondary" disabled={loading||pending} onClick={()=>page(project,next)}>Завантажити більше версій</button>}
+      {error&&next===null&&<button type="button" className="secondary" disabled={loading||pending} onClick={()=>page(project,0)}>Повторити завантаження версій</button>}
+      {loaders.length>0&&<label>Завантажувач модів<select value={loader} required disabled={loading||pending} onChange={e=>{onPick(null);setLoader(e.target.value as PackLoader|'');setGame('');setReleaseId('');}}><option value="">Оберіть завантажувач</option>{loaders.map(l=><option key={l} value={l}>{loaderNames[l]}</option>)}</select></label>}
+      {loader&&<label>Версія Minecraft<select value={game} required disabled={loading||pending} onChange={e=>{onPick(null);setGame(e.target.value);setReleaseId('');}}><option value="">Оберіть версію гри</option>{games.map(g=><option key={g} value={g}>{g}</option>)}</select></label>}
+      {game&&<label>Версія збірки<select value={releaseId} required disabled={loading||pending} onChange={e=>chooseFile(e.target.value)}><option value="">Оберіть реліз збірки</option>{files.map(r=><option key={r.id} value={r.id}>{r.name}{r.channel&&r.channel!=='release'?` (${r.channel})`:''}</option>)}</select></label>}
+      <p className="notice">Точна версія завантажувача визначається з маніфесту збірки. Сумісність окремих файлів та контрольні суми перевіряються під час встановлення.</p>
+      {provider==='curseforge'&&<p>Показуються доступні файли з опублікованим серверним пакетом.</p>}
+    </>}
   </div>;
 }
 
 function CreateForm({options,onCreate,pending}:{options:Options;onCreate:(s:Spec)=>Promise<boolean>;pending:boolean}){
-  const [name,setName]=useState(''),[support,setSupport]=useState(false),[loader,setLoader]=useState<Loader>('vanilla'),[game,setGame]=useState(options.versions[0]||''),[port,setPort]=useState(String(options.ports[0]||'')),[memory,setMemory]=useState('2048'),[eula,setEula]=useState(false),[whiteList,setWhiteList]=useState(true),[mode,setMode]=useState<'custom'|'pack'>('custom'),[loaders,setLoaders]=useState<string[]>([]),[loaderVersion,setLoaderVersion]=useState(''),[loading,setLoading]=useState(false),[error,setError]=useState(''),[mods,setMods]=useState<Pick[]>([]),[pack,setPack]=useState<Pick|null>(null);
+  const [name,setName]=useState(''),[support,setSupport]=useState(false),[game,setGame]=useState(options.versions[0]||''),[port,setPort]=useState(String(options.ports[0]||'')),[memory,setMemory]=useState('2048'),[eula,setEula]=useState(false),[whiteList,setWhiteList]=useState(true),[pack,setPack]=useState<PackSelection|null>(null);
   useEffect(()=>{if(!options.ports.includes(Number(port)))setPort(String(options.ports[0]||''));},[options.ports.join(','),port]);
-  useEffect(()=>{setMods([]);setPack(null);setLoaderVersion('');setLoaders([]);setError('');if(loader==='vanilla'||mode==='pack'||!game){setLoading(false);return;}let live=true;setLoading(true);request<string[]>('/loaders'+query({version:game,loader})).then(x=>{if(live){setLoaders(x);setLoaderVersion(x[0]||'');}}).catch(e=>{if(live)setError(textError(e));}).finally(()=>{if(live)setLoading(false);});return()=>{live=false;};},[loader,game,mode]);
-  const canCreate=!!name.trim()&&!!game&&!!port&&eula&&!pending&&!loading&&(loader==='vanilla'||(mode==='pack'?!!pack:!!loaderVersion));
-  return <form className="mc-create" onSubmit={async e=>{e.preventDefault();if(!canCreate)return;await onCreate({name:name.trim(),version:game,loader,loader_version:loader!=='vanilla'&&mode==='custom'?loaderVersion:null,port:Number(port),memory_mb:Number(memory),mods:loader!=='vanilla'&&mode==='custom'?mods.map(ref):[],pack:loader!=='vanilla'&&mode==='pack'&&pack?ref(pack):null,accept_eula:eula,white_list:whiteList});}}>
+  const maxHeap=options.max_heap_mb??4096;
+  const heaps=[...new Set([1024,2048,3072,4096,6144,8192,10240,12288,maxHeap])].filter(m=>m<=maxHeap).sort((a,b)=>a-b);
+  useEffect(()=>{if(!heaps.includes(Number(memory)))setMemory(String(heaps[0]||1024));},[maxHeap,memory]);
+  const canCreate=Number(memory)<=maxHeap&&!!name.trim()&&!!port&&options.ports.includes(Number(port))&&eula&&!pending&&(support?!!pack&&options.versions.includes(pack.game):options.versions.includes(game));
+  return <form className="mc-create" onSubmit={async e=>{e.preventDefault();if(!canCreate)return;await onCreate({name:name.trim(),version:support&&pack?pack.game:game,loader:support&&pack?pack.loader:'vanilla',loader_version:null,port:Number(port),memory_mb:Number(memory),mods:[],pack:support&&pack?{provider:pack.provider,project_id:pack.project.id,version_id:pack.release.id}:null,accept_eula:eula,white_list:whiteList});}}>
     <h3>Новий Minecraft-сервер</h3>
+    <label className="check"><input type="checkbox" disabled={pending} checked={support} onChange={e=>{setSupport(e.target.checked);setPack(null);}}/>Підтримка модів</label>
+    {support?<>
+      <label>Режим<select value="pack" disabled={pending} onChange={()=>{}}><option value="pack">Готова збірка (Modpack)</option><option value="custom" disabled>Власна збірка (незабаром)</option></select></label>
+      <PackCatalog options={options} onPick={setPack} pending={pending}/>
+      {pack&&<p>{pack.project.name} · {loaderNames[pack.loader]} · Minecraft {pack.game} · {pack.release.name}</p>}
+    </>:<label>Версія Minecraft<select value={game} onChange={e=>setGame(e.target.value)} required><option value="">Оберіть версію</option>{options.versions.map(v=><option key={v}>{v}</option>)}</select></label>}
     <label>Назва<input maxLength={64} required value={name} onChange={e=>setName(e.target.value)} placeholder="Survival"/></label>
-    <label className="check"><input type="checkbox" checked={support} onChange={e=>{setSupport(e.target.checked);setLoader(e.target.checked?'fabric':'vanilla');setMode('custom');setMods([]);setPack(null);}}/>Підтримка модів</label>
-    {support&&<><label>Тип сервера<select value={loader} onChange={e=>setLoader(e.target.value as Loader)}><option value="fabric">Fabric</option><option value="forge">Forge</option></select></label><label>Режим<select value={mode} onChange={e=>setMode(e.target.value as 'custom'|'pack')}><option value="custom">Власна збірка</option><option value="pack">Готовий Modpack</option></select></label></>}
-    <label>Версія Minecraft<select value={game} onChange={e=>setGame(e.target.value)} required><option value="">Оберіть версію</option>{options.versions.map(v=><option key={v}>{v}</option>)}</select></label>
-    {support&&mode==='custom'&&<label>Версія {loaderNames[loader]}<select value={loaderVersion} onChange={e=>setLoaderVersion(e.target.value)} required><option value="">{loading?'Завантаження…':'Оберіть версію'}</option>{loaders.map(v=><option key={v}>{v}</option>)}</select></label>}
-    {error&&<p role="alert" className="error">{error}</p>}
-    {support&&mode==='custom'&&!loading&&!loaders.length&&<p className="notice">Для обраної версії немає підтримуваних версій завантажувача.</p>}
-    {support&&game&&(mode==='pack'||loaderVersion)&&<Catalog key={`${game}/${loader}/${mode}`} game={game} loader={loader} kind={mode==='pack'?'modpack':'mod'} curseforge={options.curseforge} onPick={p=>mode==='pack'?setPack(p):setMods(old=>[...old.filter(x=>x.provider!==p.provider||x.project_id!==p.project_id),p])}/>}
-    {mode==='custom'&&mods.length>0&&<div className="mc-modlist"><strong>Обрані моди ({mods.length})</strong>{mods.map(m=><div key={`${m.provider}/${m.project_id}`} className="mc-line"><span>{m.name} · {m.versionName}</span><button type="button" className="secondary" onClick={()=>setMods(old=>old.filter(x=>x!==m))}>Прибрати</button></div>)}</div>}
-    {mode==='pack'&&pack&&<div className="mc-line"><span>{pack.name} · {pack.versionName}</span><button type="button" className="secondary" onClick={()=>setPack(null)}>Прибрати</button></div>}
     <label>Доступний TCP-порт<select value={port} onChange={e=>setPort(e.target.value)} required><option value="">Немає доступних портів</option>{options.ports.map(p=><option key={p}>{p}</option>)}</select></label>
-    <label>Максимум Java heap<select value={memory} onChange={e=>setMemory(e.target.value)}><option value="1024">1 GB</option><option value="2048">2 GB</option><option value="3072">3 GB</option><option value="4096">4 GB</option></select></label>
+    <label>Максимум Java heap<select value={memory} onChange={e=>setMemory(e.target.value)}><>{heaps.map(m=><option key={m} value={m}>{m/1024} GB</option>)}</></select></label>
+    {support&&<p className="notice">Великі збірки можуть потребувати більше за поточний ліміт {maxHeap/1024} GB Java heap.</p>}
     <p className="notice">Потрібна Java встановиться автоматично, якщо пакет доступний в Ubuntu. Моди — сторонній код; обирайте перевірених авторів.</p>
     <label className="check"><input type="checkbox" checked={whiteList} onChange={e=>setWhiteList(e.target.checked)}/>Увімкнути whitelist (після запуску додайте гравців у налаштуваннях)</label>
     <label className="check"><input type="checkbox" checked={eula} onChange={e=>setEula(e.target.checked)}/>Приймаю <a href="https://www.minecraft.net/eula" target="_blank" rel="noreferrer">Minecraft EULA</a></label>

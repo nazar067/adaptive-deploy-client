@@ -20,9 +20,9 @@ async function proxy(res:express.Response,method:string,path:string,body?:unknow
 app.get('/api/minecraft/instances',(_,res)=>proxy(res,'GET','/minecraft/instances'));
 app.get('/api/minecraft/instances/:route',(req,res)=>{
  const route=req.params.route;
- if(!['options','loaders','search','versions'].includes(route)){res.sendStatus(404);return;}
+ if(!['options','loaders','search','versions','pack-search','pack-versions'].includes(route)){res.sendStatus(404);return;}
  const params=new URLSearchParams();
- for(const k of ['version','loader','provider','kind','q','project']){const v=req.query[k];if(typeof v==='string'&&v.length<=100)params.set(k,v);}
+ for(const k of ['version','loader','provider','kind','q','project','index']){const v=req.query[k];if(typeof v==='string'&&v.length<=100)params.set(k,v);}
  return proxy(res,'GET',`/minecraft/instances/${route}?${params.toString()}`);
 });
 app.post('/api/minecraft/instances',(req,res)=>proxy(res,'POST','/minecraft/instances',req.body));
