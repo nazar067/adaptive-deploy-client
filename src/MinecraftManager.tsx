@@ -5,7 +5,7 @@ type Loader='vanilla'|'fabric'|'forge'|'neoforge';
 type Provider='modrinth'|'curseforge';
 type Ref={provider:Provider;project_id:string;version_id:string};
 type Option={id:string;name:string};
-type Spec={name:string;version:string;loader:Loader;loader_version:string|null;port:number;memory_mb:number;mods:Ref[];pack:Ref|null;accept_eula:boolean;white_list?:boolean};
+type Spec={name:string;version:string;loader:Loader;loader_version:string|null;port:number;memory_mb:number;mods:Ref[];pack:Ref|null;accept_eula:boolean;white_list?:boolean;custom_upload?:boolean};
 export type Instance={id:string;slot:string;spec:Spec;ready:boolean;active:boolean;busy:boolean;status:string;action?:string;error?:string;java_major?:number;loader_version?:string;mods_installed:string[];steps:{name:string;status:string}[];duration_seconds?:number;firewall?:string};
 type Options={versions:string[];ports:number[];curseforge:boolean;limit:number;max_heap_mb?:number};
 const base='/minecraft/instances';
@@ -73,28 +73,80 @@ function PackCatalog({options,onPick,pending}:{options:Options;onPick:(p:PackSel
   </div>;
 }
 
-function CreateForm({options,onCreate,pending}:{options:Options;onCreate:(s:Spec)=>Promise<boolean>;pending:boolean}){
+type UploadProgress=(text:string)=>void;
+function uploadCustom(spec:Spec,files:File[],progress:UploadProgress):Promise<{id:string}>{
+  return new Promise((resolve,reject)=>{
+    const body=new FormData();body.append('spec',JSON.stringify(spec));for(const file of files)body.append('files',file,file.name);
+    const xhr=new XMLHttpRequest();xhr.open('POST','/api'+base+'/custom');xhr.responseType='json';xhr.timeout=900000;
+    xhr.upload.onprogress=e=>{if(e.lengthComputable)progress(`Завантаження: ${Math.round(e.loaded/e.total*100)}%`);};
+    xhr.upload.onload=()=>progress('Перевірка JAR та ClamAV…');
+    xhr.onload=()=>{if(xhr.status>=200&&xhr.status<300&&typeof xhr.response?.id==='string')resolve(xhr.response);else reject(Error(typeof xhr.response?.detail==='string'?xhr.response.detail:xhr.status===413?'Перевищено ліміт завантаження.':`Помилка завантаження (HTTP ${xhr.status})`));};
+    xhr.onerror=()=>reject(Error('Не вдалося завантажити моди: перевірте з’єднання.'));
+    xhr.ontimeout=()=>reject(Error('Перевищено час очікування. Перевірте список серверів перед повторною спробою.'));
+    xhr.onabort=()=>reject(Error('Завантаження перервано.'));
+    progress('Підготовка завантаження…');xhr.send(body);
+  });
+}
+const MIB=1024*1024;
+function CustomFiles({files,onChange,pending}:{files:File[];onChange:(files:File[])=>void;pending:boolean}){
+  const [error,setError]=useState('');
+  function add(incoming:File[]){
+    if(pending)return;
+    const combined=[...files];const names=new Set(files.map(f=>f.name.toLowerCase()));
+    for(const f of incoming){
+      if(!/^[A-Za-z0-9_][A-Za-z0-9_.+()\[\] ,@!\-]{0,199}\.jar$/i.test(f.name)||f.name.includes('..')||!f.size||f.size>128*MIB){setError(`${f.name}: потрібен непорожній JAR до 128 МіБ із коректною назвою.`);return;}
+      if(names.has(f.name.toLowerCase())){setError(`Повторювана назва: ${f.name}. Приберіть попередній файл.`);return;}
+      names.add(f.name.toLowerCase());combined.push(f);
+    }
+    if(combined.length>500||combined.reduce((sum,f)=>sum+f.size,0)>512*MIB){setError('Максимум 500 JAR-файлів, сумарно до 512 МіБ.');return;}
+    setError('');onChange(combined);
+  }
+  return <section className="mc-catalog"><h3>Власна збірка</h3>
+    <div className="mc-upload-zone" onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();add(Array.from(e.dataTransfer.files));}}>
+      <label>Перетягніть або оберіть JAR-файли<input type="file" multiple accept=".jar,application/java-archive" disabled={pending} onChange={e=>{add(Array.from(e.currentTarget.files||[]));e.currentTarget.value='';}}/></label>
+      <small>До 500 файлів · 128 МіБ на файл · 512 МіБ загалом</small>
+    </div>
+    {error&&<p role="alert" className="error">{error}</p>}
+    <p>Обрано {files.length} · {(files.reduce((sum,f)=>sum+f.size,0)/MIB).toFixed(1)} МіБ</p>
+    {!!files.length&&<><details className="mc-mods-details"><summary>Обрані моди ({files.length})</summary><div className="mc-modlist">{files.map(f=><div key={f.name} className="mc-line"><span>{f.name} · {(f.size/MIB).toFixed(1)} МіБ</span><button type="button" className="secondary" disabled={pending} onClick={()=>{setError('');onChange(files.filter(x=>x!==f));}}>Прибрати</button></div>)}</div></details><button type="button" className="secondary" disabled={pending} onClick={()=>{setError('');onChange([]);}}>Очистити список</button></>}
+    <p className="notice">Перед створенням файли перевіряються ClamAV і за метаданими модів. Завантажуйте тільки довірені моди з усіма потрібними залежностями.</p>
+  </section>;
+}
+function CreateForm({options,onCreate,pending,submitError}:{options:Options;onCreate:(s:Spec,files?:File[],progress?:UploadProgress)=>Promise<boolean>;pending:boolean;submitError:string}){
   const [name,setName]=useState(''),[support,setSupport]=useState(false),[game,setGame]=useState(options.versions[0]||''),[port,setPort]=useState(String(options.ports[0]||'')),[memory,setMemory]=useState('2048'),[eula,setEula]=useState(false),[whiteList,setWhiteList]=useState(true),[pack,setPack]=useState<PackSelection|null>(null);
+  const [mode,setMode]=useState<'pack'|'custom'>('pack'),[files,setFiles]=useState<File[]>([]),[customLoader,setCustomLoader]=useState<PackLoader>('fabric'),[loaderVersion,setLoaderVersion]=useState(''),[loaderVersions,setLoaderVersions]=useState<string[]>([]),[loaderError,setLoaderError]=useState(''),[loading,setLoading]=useState(false),[progress,setProgress]=useState('');
+  const custom=support&&mode==='custom';
   useEffect(()=>{if(!options.ports.includes(Number(port)))setPort(String(options.ports[0]||''));},[options.ports.join(','),port]);
+  useEffect(()=>{
+    setLoaderVersion('');setLoaderVersions([]);setLoaderError('');
+    if(!custom||!game){setLoading(false);return;}
+    let live=true;setLoading(true);
+    request<string[]>('/loaders'+query({loader:customLoader,version:game})).then(x=>{if(live){setLoaderVersions(x);setLoaderVersion(x[0]||'');}}).catch(e=>{if(live)setLoaderError(textError(e));}).finally(()=>{if(live)setLoading(false);});
+    return()=>{live=false;};
+  },[custom,game,customLoader]);
   const maxHeap=options.max_heap_mb??4096;
-  const heaps=[...new Set([1024,2048,3072,4096,6144,8192,10240,12288,maxHeap])].filter(m=>m<=maxHeap).sort((a,b)=>a-b);
+  const heaps=[...new Set([1024,2048,3072,4096,6144,8192,10240,12288,16384,maxHeap])].filter(m=>m<=maxHeap).sort((a,b)=>a-b);
   useEffect(()=>{if(!heaps.includes(Number(memory)))setMemory(String(heaps[0]||1024));},[maxHeap,memory]);
-  const canCreate=Number(memory)<=maxHeap&&!!name.trim()&&!!port&&options.ports.includes(Number(port))&&eula&&!pending&&(support?!!pack&&options.versions.includes(pack.game):options.versions.includes(game));
-  return <form className="mc-create" onSubmit={async e=>{e.preventDefault();if(!canCreate)return;await onCreate({name:name.trim(),version:support&&pack?pack.game:game,loader:support&&pack?pack.loader:'vanilla',loader_version:null,port:Number(port),memory_mb:Number(memory),mods:[],pack:support&&pack?{provider:pack.provider,project_id:pack.project.id,version_id:pack.release.id}:null,accept_eula:eula,white_list:whiteList});}}>
+  const canCreate=Number(memory)<=maxHeap&&!!name.trim()&&!!port&&options.ports.includes(Number(port))&&eula&&!pending&&(custom?files.length>0&&options.versions.includes(game)&&!loading&&loaderVersions.includes(loaderVersion):support?!!pack&&options.versions.includes(pack.game):options.versions.includes(game));
+  return <form className="mc-create" onSubmit={async e=>{e.preventDefault();if(!canCreate)return;try{await onCreate({name:name.trim(),version:support&&!custom&&pack?pack.game:game,loader:custom?customLoader:support&&pack?pack.loader:'vanilla',loader_version:custom?loaderVersion:null,port:Number(port),memory_mb:Number(memory),mods:[],pack:support&&!custom&&pack?{provider:pack.provider,project_id:pack.project.id,version_id:pack.release.id}:null,accept_eula:eula,white_list:whiteList,custom_upload:custom},custom?files:undefined,setProgress);}finally{setProgress('');}}}>
     <h3>Новий Minecraft-сервер</h3>
-    <label className="check"><input type="checkbox" disabled={pending} checked={support} onChange={e=>{setSupport(e.target.checked);setPack(null);}}/>Підтримка модів</label>
+    <label className="check"><input type="checkbox" disabled={pending} checked={support} onChange={e=>{setSupport(e.target.checked);setPack(null);setMode('pack');setFiles([]);}}/>Підтримка модів</label>
     {support?<>
-      <label>Режим<select value="pack" disabled={pending} onChange={()=>{}}><option value="pack">Готова збірка (Modpack)</option><option value="custom" disabled>Власна збірка (незабаром)</option></select></label>
-      <PackCatalog options={options} onPick={setPack} pending={pending}/>
-      {pack&&<p>{pack.project.name} · {loaderNames[pack.loader]} · Minecraft {pack.game} · {pack.release.name}</p>}
-    </>:<label>Версія Minecraft<select value={game} onChange={e=>setGame(e.target.value)} required><option value="">Оберіть версію</option>{options.versions.map(v=><option key={v}>{v}</option>)}</select></label>}
-    <label>Назва<input maxLength={64} required value={name} onChange={e=>setName(e.target.value)} placeholder="Survival"/></label>
-    <label>Доступний TCP-порт<select value={port} onChange={e=>setPort(e.target.value)} required><option value="">Немає доступних портів</option>{options.ports.map(p=><option key={p}>{p}</option>)}</select></label>
-    <label>Максимум Java heap<select value={memory} onChange={e=>setMemory(e.target.value)}><>{heaps.map(m=><option key={m} value={m}>{m/1024} GB</option>)}</></select></label>
+      <label>Режим<select value={mode} disabled={pending} onChange={e=>{setMode(e.target.value as 'pack'|'custom');setPack(null);setFiles([]);}}><option value="pack">Готова збірка (Modpack)</option><option value="custom">Власна збірка (JAR-файли)</option></select></label>
+      {custom?<><CustomFiles files={files} onChange={setFiles} pending={pending}/><label>Завантажувач модів<select value={customLoader} disabled={pending} onChange={e=>{setLoaderVersion('');setLoaderVersions([]);setCustomLoader(e.target.value as PackLoader);}}><option value="fabric">Fabric</option><option value="forge">Forge</option><option value="neoforge">NeoForge</option></select></label>
+      <label>Версія Minecraft<select value={game} disabled={pending} onChange={e=>{setLoaderVersion('');setLoaderVersions([]);setGame(e.target.value);}} required><option value="">Оберіть версію</option>{options.versions.map(v=><option key={v}>{v}</option>)}</select></label>
+      <label>Версія {loaderNames[customLoader]}<select value={loaderVersion} disabled={pending||loading} onChange={e=>setLoaderVersion(e.target.value)} required><option value="">{loading?'Завантаження…':'Оберіть версію'}</option>{loaderVersions.map(v=><option key={v}>{v}</option>)}</select></label>
+      {loaderError&&<p className="error" role="alert">{loaderError}</p>}{!loading&&!loaderError&&!loaderVersions.length&&<p className="notice">Немає доступних версій цього завантажувача для вибраної гри.</p>}</>:<><PackCatalog options={options} onPick={setPack} pending={pending}/>{pack&&<p>{pack.project.name} · {loaderNames[pack.loader]} · Minecraft {pack.game} · {pack.release.name}</p>}</>}
+    </>:<label>Версія Minecraft<select value={game} disabled={pending} onChange={e=>setGame(e.target.value)} required><option value="">Оберіть версію</option>{options.versions.map(v=><option key={v}>{v}</option>)}</select></label>}
+    <label>Назва<input maxLength={64} required value={name} disabled={pending} onChange={e=>setName(e.target.value)} placeholder="Survival"/></label>
+    <label>Доступний TCP-порт<select value={port} disabled={pending} onChange={e=>setPort(e.target.value)} required><option value="">Немає доступних портів</option>{options.ports.map(p=><option key={p}>{p}</option>)}</select></label>
+    <label>Максимум Java heap<select value={memory} disabled={pending} onChange={e=>setMemory(e.target.value)}>{heaps.map(m=><option key={m} value={m}>{m/1024} GB</option>)}</select></label>
     {support&&<p className="notice">Великі збірки можуть потребувати більше за поточний ліміт {maxHeap/1024} GB Java heap.</p>}
     <p className="notice">Потрібна Java встановиться автоматично, якщо пакет доступний в Ubuntu. Моди — сторонній код; обирайте перевірених авторів.</p>
-    <label className="check"><input type="checkbox" checked={whiteList} onChange={e=>setWhiteList(e.target.checked)}/>Увімкнути whitelist (після запуску додайте гравців у налаштуваннях)</label>
-    <label className="check"><input type="checkbox" checked={eula} onChange={e=>setEula(e.target.checked)}/>Приймаю <a href="https://www.minecraft.net/eula" target="_blank" rel="noreferrer">Minecraft EULA</a></label>
+    <label className="check"><input type="checkbox" checked={whiteList} disabled={pending} onChange={e=>setWhiteList(e.target.checked)}/>Увімкнути whitelist (після запуску додайте гравців у налаштуваннях)</label>
+    <label className="check"><input type="checkbox" checked={eula} disabled={pending} onChange={e=>setEula(e.target.checked)}/>Приймаю <a href="https://www.minecraft.net/eula" target="_blank" rel="noreferrer">Minecraft EULA</a></label>
+    {progress&&<p role="status">{progress}</p>}
+    {submitError&&<p className="error" role="alert">{submitError}</p>}
     <button disabled={!canCreate}>{pending?'Створення…':'Створити та запустити'}</button>
   </form>;
 }
@@ -107,7 +159,7 @@ export default function MinecraftManager({enabled}:{enabled:boolean}){
   useEffect(()=>{mounted.current=true;void refresh();const t=setInterval(refresh,3000);return()=>{mounted.current=false;generation.current++;optionsGeneration.current++;clearInterval(t);};},[]);
   useEffect(()=>{if(creating&&enabled)void refreshOptions();},[creating,enabled,rows.map(r=>`${r.id}:${r.spec.port}`).join(',')]);
   const current=rows.find(x=>x.id===selected);
-  async function create(s:Spec){setPending(true);setError('');try{const r=await request<{id:string}>('',s);await refresh();setSelected(r.id);setCreating(false);return true;}catch(e){setError(textError(e));await refreshOptions();return false;}finally{setPending(false);}}
+  async function create(s:Spec,files?:File[],progress?:UploadProgress){setPending(true);setError('');try{const r=files?await uploadCustom(s,files,progress||(()=>{})):await request<{id:string}>('',s);await refresh();setSelected(r.id);setCreating(false);return true;}catch(e){setError(textError(e));await refreshOptions();return false;}finally{setPending(false);}}
   async function action(row:Instance,verb:'start'|'stop'|'delete'){
     let body:unknown={};if(verb==='delete'){const name=window.prompt(`Видалити сервер «${row.spec.name}» разом зі світом, модами та конфігураціями? Введіть точну назву для підтвердження.`);if(name===null)return;if(name!==row.spec.name){setError('Назва не збігається');return;}body={name};}
     setPending(true);setError('');try{await request(`/${encodeURIComponent(row.id)}/${verb}`,body);await refresh();}catch(e){setError(textError(e));}finally{setPending(false);}
@@ -115,8 +167,8 @@ export default function MinecraftManager({enabled}:{enabled:boolean}){
   return <section className="panel mc-manager"><div className="mc-line"><div><h2>Minecraft-сервери</h2><p>{rows.filter(x=>x.active).length} активних / {rows.length} створених</p></div><button type="button" disabled={!enabled||pending} onClick={()=>{setCreating(true);setOptions(null);if(creating)void refreshOptions();}}>+ Створити сервер</button></div>
     {!enabled&&<p className="notice">Шаблон Minecraft вимкнено в Engine. Зупинка та видалення наявних серверів залишаються доступними.</p>}
     {error&&<p role="alert" className="error">{error}</p>}
-    <div className="mc-server-list">{rows.map(r=><button type="button" key={r.id} className={'tile '+(r.id===selected&&!creating?'selected':'')} onClick={()=>{setSelected(r.id);setCreating(false);}}><span className={'dot '+(r.active?'on':'')}/><strong>{r.spec.name}</strong><small>{loaderNames[r.spec.loader]} · {r.spec.version} · :{r.spec.port}</small><small>{r.busy?'Виконується':r.active?'Активний':r.status==='failed'?'Помилка':'Зупинений'}</small></button>)}</div>
-    {creating&&enabled?<><button type="button" className="secondary" onClick={()=>setCreating(false)}>Скасувати</button>{options?<><p>Доступно {options.ports.length} портів · Ліміт {options.limit} нових серверів</p><CreateForm options={options} onCreate={create} pending={pending}/></>:<><p>Завантаження параметрів…</p><button className="secondary" type="button" onClick={refreshOptions}>Оновити параметри</button></>}</>:current?<div className="mc-details"><h3>{current.spec.name}</h3><p>{loaderNames[current.spec.loader]} {current.loader_version||current.spec.loader_version||''} · Minecraft {current.spec.version} · TCP {current.spec.port}</p><p>Java {current.java_major||'—'} · Heap {current.spec.memory_mb} MB</p><p><code>/var/lib/adaptive-workloads/{current.slot}/data/</code></p>
+    <div className="mc-server-list">{rows.map(r=><button type="button" key={r.id} className={'tile '+(r.id===selected&&!creating?'selected':'')} disabled={pending} onClick={()=>{setSelected(r.id);setCreating(false);}}><span className={'dot '+(r.active?'on':'')}/><strong>{r.spec.name}</strong><small>{loaderNames[r.spec.loader]} · {r.spec.version} · :{r.spec.port}</small><small>{r.busy?'Виконується':r.active?'Активний':r.status==='failed'?'Помилка':'Зупинений'}</small></button>)}</div>
+    {creating&&enabled?<><button type="button" className="secondary" disabled={pending} onClick={()=>setCreating(false)}>Скасувати</button>{options?<><p>Доступно {options.ports.length} портів · Ліміт {options.limit} нових серверів</p><CreateForm options={options} onCreate={create} pending={pending} submitError={error}/></>:<><p>Завантаження параметрів…</p><button className="secondary" type="button" onClick={refreshOptions}>Оновити параметри</button></>}</>:current?<div className="mc-details"><h3>{current.spec.name}</h3><p>{loaderNames[current.spec.loader]} {current.loader_version||current.spec.loader_version||''} · Minecraft {current.spec.version} · TCP {current.spec.port}</p><p>Java {current.java_major||'—'} · Heap {current.spec.memory_mb} MB</p><p><code>/var/lib/adaptive-workloads/{current.slot}/data/</code></p>
       <div className="actions"><button disabled={!enabled||pending||current.busy||current.active} onClick={()=>action(current,'start')}>{current.ready?'Запустити':'Повторити розгортання'}</button><button className="secondary" disabled={pending||current.busy||!current.active} onClick={()=>action(current,'stop')}>Зупинити</button><button className="mc-delete" disabled={pending||current.busy} onClick={()=>action(current,'delete')}>Видалити</button></div>
       <MinecraftAdmin key={current.id} row={current} request={request}>
       {current.firewall&&<p>Firewall: {({added:'Правило створено',existing:'Правило вже існує',external:'Зовнішнє правило (не видаляється AdaptiveDeploy)',disabled:'Автоматичне керування вимкнено',removed:'Видалено',absent:'Правила немає'} as Record<string,string>)[current.firewall]||current.firewall}</p>}

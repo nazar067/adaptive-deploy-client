@@ -26,6 +26,24 @@ app.get('/api/minecraft/instances/:route',(req,res)=>{
  return proxy(res,'GET',`/minecraft/instances/${route}?${params.toString()}`);
 });
 app.post('/api/minecraft/instances',(req,res)=>proxy(res,'POST','/minecraft/instances',req.body));
+// Multipart uploads bypass the JSON proxy and are streamed to Engine.
+app.post('/api/minecraft/instances/custom',(req,res)=>{
+ const type=req.get('content-type')||'',length=req.get('content-length')||'';
+ if(!/^multipart\/form-data(?:;|$)/i.test(type)){res.status(415).json({detail:'Expected multipart/form-data'});return;}
+ if(!/^\d{1,10}$/.test(length)){res.status(411).json({detail:'Content-Length required'});return;}
+ if(Number(length)<=0||Number(length)>513*1024*1024){res.status(413).json({detail:'Ліміт завантаження: 512 МіБ модів.'});return;}
+ const upstream=http.request({socketPath:engine,path:'/minecraft/instances/custom',method:'POST',headers:{'Content-Type':type,'Content-Length':length}},response=>{
+  const chunks:Buffer[]=[];let size=0;
+  response.on('data',(chunk:Buffer)=>{size+=chunk.length;if(size>32768){response.destroy();if(!res.headersSent&&!res.destroyed)res.status(502).json({detail:'Invalid upload response'});}else chunks.push(chunk);});
+  response.on('end',()=>{if(res.headersSent||res.destroyed)return;try{res.status(response.statusCode||502).json(JSON.parse(Buffer.concat(chunks).toString()));}catch{res.status(502).json({detail:'Invalid upload response'});}});
+  response.on('error',()=>{if(!res.headersSent&&!res.destroyed)res.status(502).json({detail:'Upload interrupted'});});
+ });
+ upstream.setTimeout(600000,()=>upstream.destroy(Error('Engine upload timeout')));
+ upstream.on('error',()=>{if(!res.headersSent&&!res.destroyed)res.status(502).json({detail:'Engine upload unavailable'});});
+ req.on('aborted',()=>upstream.destroy());req.on('error',()=>upstream.destroy());res.on('close',()=>upstream.destroy());
+ req.pipe(upstream);
+});
+
 // Stream binary ZIPs separately from the bounded JSON proxy. Never buffer the whole archive.
 app.get('/api/minecraft/instances/:id/mods.zip',(req,res)=>{
  const id=req.params.id;
