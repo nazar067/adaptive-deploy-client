@@ -13,7 +13,7 @@ app.post('/api/login',limiter,async(req,res)=>{const {login,password}=req.body||
 app.use('/api',async(req,res,next)=>{const token=session(req);if(!token){res.status(401).json({detail:'Authentication required'});return;}const {rows}=await pool.query('SELECT administrator.login FROM sessions CROSS JOIN administrator WHERE token_hash=$1 AND expires_at>now() AND administrator.id=1',[tokenHash(token)]);if(!rows[0]){res.status(401).json({detail:'Authentication required'});return;}res.locals.login=rows[0].login;next();});
 app.get('/api/me',(_,res)=>res.json({login:res.locals.login}));
 app.post('/api/logout',async(req,res)=>{const token=session(req);if(token)await pool.query('DELETE FROM sessions WHERE token_hash=$1',[tokenHash(token)]);res.clearCookie(cookie,options).json({ok:true});});
-function callEngine(method:string,path:string,body?:unknown):Promise<{status:number,data:unknown}>{return new Promise((ok,fail)=>{const content=body===undefined?undefined:JSON.stringify(body);const request=http.request({socketPath:engine,path,method,headers:content?{'Content-Type':'application/json','Content-Length':Buffer.byteLength(content)}:{}},response=>{const chunks:Buffer[]=[];let size=0;response.on('data',(chunk:Buffer)=>{size+=chunk.length;if(size>(path==='/minecraft/instances'?2*1024*1024:512*1024)){response.destroy();fail(Error('Response too large'));}else chunks.push(chunk);});response.on('error',fail);response.on('end',()=>{try{ok({status:response.statusCode||502,data:JSON.parse(Buffer.concat(chunks).toString())});}catch(e){fail(e);}});});request.setTimeout(15000,()=>request.destroy(Error('Engine timeout')));request.on('error',fail);request.end(content);});}
+function callEngine(method:string,path:string,body?:unknown):Promise<{status:number,data:unknown}>{return new Promise((ok,fail)=>{const content=body===undefined?undefined:JSON.stringify(body);const request=http.request({socketPath:engine,path,method,headers:content?{'Content-Type':'application/json','Content-Length':Buffer.byteLength(content)}:{}},response=>{const chunks:Buffer[]=[];let size=0;response.on('data',(chunk:Buffer)=>{size+=chunk.length;if(size>(path==='/minecraft/instances'?12*1024*1024:512*1024)){response.destroy();fail(Error('Response too large'));}else chunks.push(chunk);});response.on('error',fail);response.on('end',()=>{try{ok({status:response.statusCode||502,data:JSON.parse(Buffer.concat(chunks).toString())});}catch(e){fail(e);}});});request.setTimeout(15000,()=>request.destroy(Error('Engine timeout')));request.on('error',fail);request.end(content);});}
 async function proxy(res:express.Response,method:string,path:string,body?:unknown){try{const r=await callEngine(method,path,body);res.status(r.status).json(r.data);}catch{res.status(502).json({detail:'Engine unavailable'});}}
 
 // Exact authenticated routes only. Reconstruct query strings instead of forwarding arbitrary paths.
@@ -26,6 +26,28 @@ app.get('/api/minecraft/instances/:route',(req,res)=>{
  return proxy(res,'GET',`/minecraft/instances/${route}?${params.toString()}`);
 });
 app.post('/api/minecraft/instances',(req,res)=>proxy(res,'POST','/minecraft/instances',req.body));
+// Stream binary ZIPs separately from the bounded JSON proxy. Never buffer the whole archive.
+app.get('/api/minecraft/instances/:id/mods.zip',(req,res)=>{
+ const id=req.params.id;
+ if(!/^[a-f0-9]{32}$/.test(id)){res.sendStatus(404);return;}
+ const upstream=http.request({socketPath:engine,path:`/minecraft/instances/${id}/mods.zip`,method:'GET'},response=>{
+  const status=response.statusCode||502;
+  if(status!==200){
+   const chunks:Buffer[]=[];let size=0;
+   response.on('data',(chunk:Buffer)=>{size+=chunk.length;if(size>32768){response.destroy();if(!res.headersSent)res.status(502).json({detail:'Invalid archive response'});}else chunks.push(chunk);});
+   response.on('end',()=>{if(res.headersSent||res.destroyed)return;let detail='Mods download unavailable';try{const body=JSON.parse(Buffer.concat(chunks).toString());if(typeof body.detail==='string')detail=body.detail;}catch{}res.status(status).json({detail});});
+  }else if(response.headers['content-type']?.split(';')[0]==='application/zip'){
+   res.status(200).set({'Content-Type':'application/zip','Content-Disposition':`attachment; filename="minecraft-${id.slice(0,8)}-mods.zip"`,'X-Accel-Buffering':'no','Cache-Control':'no-store'});
+   res.flushHeaders();response.pipe(res);
+  }else{response.destroy();res.status(502).json({detail:'Invalid archive response'});}
+  response.on('error',()=>{if(res.destroyed)return;if(res.headersSent)res.destroy();else res.status(502).json({detail:'Mods download interrupted'});});
+  res.on('close',()=>response.destroy());
+ });
+ upstream.setTimeout(30000,()=>upstream.destroy(Error('Engine timeout')));
+ upstream.on('error',()=>{if(res.destroyed)return;if(res.headersSent)res.destroy();else res.status(502).json({detail:'Engine unavailable'});});
+ res.on('close',()=>upstream.destroy());
+ upstream.end();
+});
 app.get('/api/minecraft/instances/:id/:view',(req,res)=>{
  const {id,view}=req.params;
  if(!/^[a-f0-9]{32}$/.test(id)||!['logs','settings'].includes(view)){res.sendStatus(404);return;}

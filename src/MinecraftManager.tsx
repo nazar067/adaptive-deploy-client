@@ -120,7 +120,10 @@ export default function MinecraftManager({enabled}:{enabled:boolean}){
       <div className="actions"><button disabled={!enabled||pending||current.busy||current.active} onClick={()=>action(current,'start')}>{current.ready?'Запустити':'Повторити розгортання'}</button><button className="secondary" disabled={pending||current.busy||!current.active} onClick={()=>action(current,'stop')}>Зупинити</button><button className="mc-delete" disabled={pending||current.busy} onClick={()=>action(current,'delete')}>Видалити</button></div>
       <MinecraftAdmin key={current.id} row={current} request={request}>
       {current.firewall&&<p>Firewall: {({added:'Правило створено',existing:'Правило вже існує',external:'Зовнішнє правило (не видаляється AdaptiveDeploy)',disabled:'Автоматичне керування вимкнено',removed:'Видалено',absent:'Правила немає'} as Record<string,string>)[current.firewall]||current.firewall}</p>}
-      <h3>Встановлені моди ({current.mods_installed.length})</h3>{current.mods_installed.length?<div className="mc-modlist">{current.mods_installed.map(m=><div key={m}>{m}</div>)}</div>:<p>Моди не знайдено.</p>}
+      <div className="mc-mods-panel">
+        <div className="mc-line"><h3>Встановлені моди ({current.mods_installed.length})</h3>{current.ready&&!current.busy&&current.mods_installed.length>0&&<a className="mc-mods-download" href={`/api${base}/${encodeURIComponent(current.id)}/mods.zip`} download>Завантажити моди (.zip)</a>}</div>
+        {current.mods_installed.length>0?<details key={current.id} className="mc-mods-details"><summary>Список модів ({current.mods_installed.length})</summary><div className="mc-modlist">{current.mods_installed.map(m=><div key={m}>{m}</div>)}</div></details>:<p>Моди не знайдено.</p>}
+      </div>
       <h3>Остання операція</h3><p>{statuses[current.status]||current.status}{current.duration_seconds!==undefined?` · ${current.duration_seconds} с`:''}</p>{current.steps.map((s,i)=><div className="step" key={i}><span>{s.name}</span><span>{statuses[s.status]||s.status}</span></div>)}{current.error&&<p role="alert" className="error">{current.error}</p>}
       </MinecraftAdmin>
     </div>:<p>Створіть перший Minecraft-сервер.</p>}
