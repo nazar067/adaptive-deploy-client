@@ -94,7 +94,7 @@ function CustomFiles({files,onChange,pending}:{files:File[];onChange:(files:File
     if(pending)return;
     const combined=[...files];const names=new Set(files.map(f=>f.name.toLowerCase()));
     for(const f of incoming){
-      if(!/^[A-Za-z0-9_][A-Za-z0-9_.+()\[\] ,@!\-]{0,199}\.jar$/i.test(f.name)||f.name.includes('..')||!f.size||f.size>128*MIB){setError(`${f.name}: потрібен непорожній JAR до 128 МіБ із коректною назвою.`);return;}
+      if(!/^[A-Za-z0-9_+][A-Za-z0-9_.+()\[\] ,@!\-]{0,199}\.jar$/i.test(f.name)||f.name.includes('..')||!f.size||f.size>128*MIB){setError(`${f.name}: потрібен непорожній JAR до 128 МіБ із коректною назвою.`);return;}
       if(names.has(f.name.toLowerCase())){setError(`Повторювана назва: ${f.name}. Приберіть попередній файл.`);return;}
       names.add(f.name.toLowerCase());combined.push(f);
     }
