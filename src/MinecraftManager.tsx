@@ -6,7 +6,7 @@ type Provider='modrinth'|'curseforge';
 type Ref={provider:Provider;project_id:string;version_id:string};
 type Option={id:string;name:string};
 type Spec={name:string;version:string;loader:Loader;loader_version:string|null;port:number;memory_mb:number;mods:Ref[];pack:Ref|null;accept_eula:boolean;white_list?:boolean;custom_upload?:boolean};
-export type Instance={id:string;slot:string;spec:Spec;ready:boolean;active:boolean;busy:boolean;status:string;action?:string;error?:string;java_major?:number;loader_version?:string;mods_installed:string[];steps:{name:string;status:string}[];duration_seconds?:number;firewall?:string};
+export type Instance={id:string;slot:string;spec:Spec;ready:boolean;active:boolean;busy:boolean;status:string;action?:string;error?:string;java_major?:number;loader_version?:string;mods_installed:string[];steps:{name:string;status:string}[];duration_seconds?:number;firewall?:string;compatibility_warnings?:string[]};
 type Options={versions:string[];ports:number[];curseforge:boolean;limit:number;max_heap_mb?:number};
 const base='/minecraft/instances';
 const statuses:Record<string,string>={queued:'У черзі',running:'Виконується',succeeded:'Успішно',failed:'Помилка',interrupted:'Перервано',executed:'Виконано',skipped:'Пропущено',verified:'Перевірено'};
@@ -79,7 +79,7 @@ function uploadCustom(spec:Spec,files:File[],progress:UploadProgress):Promise<{i
     const body=new FormData();body.append('spec',JSON.stringify(spec));for(const file of files)body.append('files',file,file.name);
     const xhr=new XMLHttpRequest();xhr.open('POST','/api'+base+'/custom');xhr.responseType='json';xhr.timeout=900000;
     xhr.upload.onprogress=e=>{if(e.lengthComputable)progress(`Завантаження: ${Math.round(e.loaded/e.total*100)}%`);};
-    xhr.upload.onload=()=>progress('Перевірка JAR та ClamAV…');
+    xhr.upload.onload=()=>progress('Підготовка завдання розгортання…');
     xhr.onload=()=>{if(xhr.status>=200&&xhr.status<300&&typeof xhr.response?.id==='string')resolve(xhr.response);else reject(Error(typeof xhr.response?.detail==='string'?xhr.response.detail:xhr.status===413?'Перевищено ліміт завантаження.':`Помилка завантаження (HTTP ${xhr.status})`));};
     xhr.onerror=()=>reject(Error('Не вдалося завантажити моди: перевірте з’єднання.'));
     xhr.ontimeout=()=>reject(Error('Перевищено час очікування. Перевірте список серверів перед повторною спробою.'));
@@ -109,7 +109,7 @@ function CustomFiles({files,onChange,pending}:{files:File[];onChange:(files:File
     {error&&<p role="alert" className="error">{error}</p>}
     <p>Обрано {files.length} · {(files.reduce((sum,f)=>sum+f.size,0)/MIB).toFixed(1)} МіБ</p>
     {!!files.length&&<><details className="mc-mods-details"><summary>Обрані моди ({files.length})</summary><div className="mc-modlist">{files.map(f=><div key={f.name} className="mc-line"><span>{f.name} · {(f.size/MIB).toFixed(1)} МіБ</span><button type="button" className="secondary" disabled={pending} onClick={()=>{setError('');onChange(files.filter(x=>x!==f));}}>Прибрати</button></div>)}</div></details><button type="button" className="secondary" disabled={pending} onClick={()=>{setError('');onChange([]);}}>Очистити список</button></>}
-    <p className="notice">Перед створенням файли перевіряються ClamAV і за метаданими модів. Завантажуйте тільки довірені моди з усіма потрібними залежностями.</p>
+    <p className="notice">Після завантаження Engine перевірить структуру JAR та ClamAV. Невідповідності метаданих показуються як попередження; остаточну сумісність визначає завантажувач під час запуску. Деякі моди можуть не завантажитися. Використовуйте лише довірені моди з усіма потрібними залежностями.</p>
   </section>;
 }
 function CreateForm({options,onCreate,pending,submitError}:{options:Options;onCreate:(s:Spec,files?:File[],progress?:UploadProgress)=>Promise<boolean>;pending:boolean;submitError:string}){
@@ -176,6 +176,11 @@ export default function MinecraftManager({enabled}:{enabled:boolean}){
         <div className="mc-line"><h3>Встановлені моди ({current.mods_installed.length})</h3>{current.ready&&!current.busy&&current.mods_installed.length>0&&<a className="mc-mods-download" href={`/api${base}/${encodeURIComponent(current.id)}/mods.zip`} download>Завантажити моди (.zip)</a>}</div>
         {current.mods_installed.length>0?<details key={current.id} className="mc-mods-details"><summary>Список модів ({current.mods_installed.length})</summary><div className="mc-modlist">{current.mods_installed.map(m=><div key={m}>{m}</div>)}</div></details>:<p>Моди не знайдено.</p>}
       </div>
+      {!!current.compatibility_warnings?.length&&<details className="mc-compatibility-warnings" key={current.id}>
+        <summary>⚠ Попередження про сумісність ({current.compatibility_warnings.length})</summary>
+        <p>Метадані не підтверджують сумісність окремих JAR. Це не результат антивірусної перевірки. Спроба запуску продовжується лише після успішної перевірки безпеки; завантажувач може відхилити або пропустити несумісні моди. Деталі запуску — у вкладці «Консоль».</p>
+        <div className="mc-modlist">{current.compatibility_warnings.map((message,index)=><div key={index}>{message}</div>)}</div>
+      </details>}
       <h3>Остання операція</h3><p>{statuses[current.status]||current.status}{current.duration_seconds!==undefined?` · ${current.duration_seconds} с`:''}</p>{current.steps.map((s,i)=><div className="step" key={i}><span>{s.name}</span><span>{statuses[s.status]||s.status}</span></div>)}{current.error&&<p role="alert" className="error">{current.error}</p>}
       </MinecraftAdmin>
     </div>:<p>Створіть перший Minecraft-сервер.</p>}
